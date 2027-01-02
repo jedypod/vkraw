@@ -2,7 +2,7 @@
 //! neighbourhoods are not point-symmetric and a red or blue photosite has one
 //! same-colour site within distance 2, so each of the 36 phases lists its own
 //! neighbours, and the colour-difference guide tests one line direction at a
-//! time (docs/HOT_PIXELS.md).
+//! time (docs/src/internals/optical-internals.md).
 use super::{guide_gain, mn, mx, outside};
 use crate::image::{Rect, XTransPattern};
 use anyhow::{Result, ensure};

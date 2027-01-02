@@ -1,8 +1,9 @@
 # Testing vkraw
 
-Automated tests, reference fixtures and Python helpers are committed. They need
-no camera footage or upstream checkout. Dependencies are pinned by `Cargo.lock`.
-Run from the repository root with Rust 1.89 or newer.
+Run the commands from the repository root with Rust 1.95 or newer.
+The repository includes reference data, synthetic inputs and Python test
+helpers. The default tests require no camera footage or separate upstream
+checkout. `Cargo.lock` pins the dependencies.
 
 ## Local checks
 
@@ -36,9 +37,9 @@ RAYON_NUM_THREADS=8 cargo test --workspace --release --locked
 cargo check -p vkraw --no-default-features --locked
 ```
 
-Default tests may skip unavailable GPU/native OpenEXR checks. A passing default
-suite therefore does not prove hardware execution or external interoperability.
-For CPU-only builds:
+By default, tests skip unavailable GPU and independent OpenEXR checks.
+Use the required checks below to verify hardware execution and file
+compatibility. For a CPU-only build, disable the default features.
 
 ```sh
 cargo test -p vkraw-core -p vkraw --no-default-features --locked
@@ -47,13 +48,16 @@ cargo build --release -p vkraw --no-default-features --locked
 
 ## Required GPU and independent OpenEXR checks
 
-Linux/Windows need a Vulkan driver. macOS uses Metal; `VKRAW_GPU_API=vulkan` runs
-the checks through MoltenVK instead. GPU stage timing is unavailable on Metal.
-`VKRAW_REQUIRE_VULKAN=1` makes unavailable adapters fail. GPU devices need
-float32 shader arithmetic only. Tests cover every algorithm, Bayer phase,
-small/odd dimensions, true borders, signed/HDR samples, flat and nearly singular
-guides, lines, ramps, edges, checkerboards, retained scratch, admission, tiling,
-allocation failure and CPU fallback.
+Linux and Windows use Vulkan. macOS uses Metal by default. If you have
+MoltenVK installed, `VKRAW_GPU_API=vulkan` selects it for comparison.
+Metal does not report per-stage GPU timings.
+
+Set `VKRAW_REQUIRE_VULKAN=1` to fail the tests if the GPU is unavailable.
+The shaders require 32-bit floating-point arithmetic. The tests exercise
+all algorithms and Bayer patterns, including small images, odd dimensions,
+edges, signed values and high dynamic range. They also cover nearly flat
+guide images, buffer reuse, memory limits, tiling and recovery from
+allocation failures.
 
 Use the reference OpenEXR Python reader independently of the Rust codec:
 
@@ -153,15 +157,15 @@ VKRAW_BRAW_DATASET=/path/to/braw/clips cargo test -p vkraw-vulkan --release --lo
 | App `settings` `jpeg_is_display_referred_and_validated_against_its_own_fields`, `format_decides_which_output_fields_apply` and persist migration tests, coordinator `jpeg_exports_one_file_per_frame_named_like_exr_frames`, CLI `a_clip_converts_every_frame_to_numbered_jpegs` and `movie_options_are_rejected_where_they_do_not_apply`, GUI `a_dropped_cube_keeps_jpeg_output_as_it_is` | JPEG through the app: shared colorspace and LUT (moved from saved `prores` settings on load), the format's extension on every output name, per-field validation, which settings apply under each format, and the CLI flags' checks |
 | App `settings` ProRes/persist tests, `movie` planning, coordinator `prores_exports_one_movie_per_sequence_and_skips_other_frames`, CLI `prores_makes_one_movie_per_sequence_through_a_lut` and `movie_options_are_rejected_where_they_do_not_apply` | ProRes settings resolve (colorspace gamut replaces the output gamut, only the colorspace changes the processing key, LUT and tags change the export key, issues per field, CFA export stays EXR), presets round-trip and old presets export EXR, one movie per sequence named by its prefix (or folder), standalone frames skipped with a note, existing movies kept or replaced, shared movie names rejected, black-frame notes, CLI rate ratios, LUT colour tags via `ffprobe`, inactive movie options rejected |
 | App `display::a_lut_replaces_the_tonescale_and_keeps_an_adjustable_gamma`, GUI `presented_lut_values_follow_the_lut_formula` (required-device Vulkan) | The viewer LUT contract (channel select, exposure, curve table, tetrahedral LUT, clamp, adjustable gamma; gamma set to 1 on load and restored on clear; old sessions) and the shader against it within one 8-bit code on Unorm and sRGB targets, over a domain wider than [0, 1], HDR and negative samples, with the NaN marker |
-| Core `mlv_source`, `scheduling::frames_decode_concurrently` | MLV through the source front door: frame geometry from the VIDF crop position (active area, crop and CFA phase), normalized and raw-code levels, camera/WBAL/matrix metadata and `mlv/*` keys, shot info, stored bytes, out-of-range frames, clips named as stills, chunk companions, the clip cache reopening a changed file, a full batch; real clips with `VKRAW_MLV_DATASET`; several frames decoding at once |
-| Core `prores_raw_source`, `source::prores_raw` unit tests and the MOV writer's reader round trip | ProRes RAW through the source front door on synthetic clips: decoded frames equal to the crate's linearized sensels, normalized and raw-code levels, every Bayer pattern, the recommended crop as camera crop, the inverted header matrix as a D65 colour matrix and the header white balance as as-shot gains, the track's display matrix turning frames and crop (and ignored on request), `prores-raw/*` keys, invalid tiles reported as frame warnings, out-of-range frames, other movies (`apch`) unsupported and named, the clip cache reopening a changed file, several frames decoding at once, a full batch; each decoder downscale level equal to the crate's reduced samples with the crop divided, MLV clips giving their mosaic whatever is asked, downscaled RGB developed and batched with its `demosaic` and `decoder-downscale` metadata; proresraw_rs's QuickTime reader on movies the MOV writer writes, vendor makes; real clips with `VKRAW_PRORES_RAW_DATASET` (decode) |
+| Core `mlv_source`, `scheduling::frames_decode_concurrently` | MLV through the public decoding interface: frame geometry from the VIDF crop position (active area, crop and CFA phase), normalized and raw-code levels, camera/WBAL/matrix metadata and `mlv/*` keys, shot info, stored bytes, out-of-range frames, clips named as stills, chunk companions, the clip cache reopening a changed file, a full batch; real clips with `VKRAW_MLV_DATASET`; several frames decoding at once |
+| Core `prores_raw_source`, `source::prores_raw` unit tests and the MOV writer's reader round trip | ProRes RAW through the public decoding interface on synthetic clips: decoded frames equal to the crate's linearized sensels, normalized and raw-code levels, every Bayer pattern, the recommended crop as camera crop, the inverted header matrix as a D65 colour matrix and the header white balance as as-shot gains, the track's display matrix turning frames and crop (and ignored on request), `prores-raw/*` keys, invalid tiles reported as frame warnings, out-of-range frames, other movies (`apch`) unsupported and named, the clip cache reopening a changed file, several frames decoding at once, a full batch; each decoder downscale level equal to the crate's reduced samples with the crop divided, MLV clips giving their mosaic whatever is asked, downscaled RGB developed and batched with its `demosaic` and `decoder-downscale` metadata; proresraw_rs's QuickTime reader on movies the MOV writer writes, vendor makes; real clips with `VKRAW_PRORES_RAW_DATASET` (decode) |
 | Vulkan `half_output_packs_every_orientation_as_the_host_turns_the_planes`, `unfused_colour_matches_the_host_exactly` (required-device Vulkan) | The RGB develop tail the GPU-resident decode route will use: the half pack in every orientation equals the CPU's turn and rounding; the unfused colour stages equal the CPU's samples exactly (the fused ones do not on the RTX 3060) |
 | Core `braw_source` `deferral_needs_a_willing_backend_and_no_host_stage`, `deferred_frames_*`, `batches_hand_deferred_frames_to_the_develop`; Vulkan `braw` `deferred_develops_match_the_host_develop`, `a_deferred_develop_beyond_the_memory_limit_is_declined` and `tests/deferred.rs` (required-device Vulkan, `BRAW_FIXTURES`) | Deferred clip frames: only a willing backend with no host stage on the RGB (not with RHI, axial CA, a CFA export) defers; a deferred Blackmagic RAW frame carries the decoded frame's geometry and metadata, levels never defer; a declined frame develops exactly as the host develops it, a taken one gets the host metadata but for the backend and "(GPU)" with incomplete tiles warned about; batches hand deferred frames to the develop, and not with RHI. On the adapter: every fixture frame decoded and developed in one submission equals the host's decode, normalization and colour within 1e-6 relative (half within one binary16 step) in three orientations; a develop beyond the GPU memory limit is declined; end to end on the Vulkan and auto backends equal to the CPU develop, metadata included, at full size and every decoder downscale level; deferred level frames carry the host level frame's size, metadata, clips and crop |
 | Vulkan `tests/prores_raw.rs` (required-device Vulkan) | ProRes RAW mosaics decoded on the GPU: through `source::decode_on` on the Vulkan and auto backends, equal to the host decode sample for sample with the same pattern, geometry, levels and metadata, in all eight orientations and four Bayer patterns, with and without invalid tiles, and parked; such a frame develops bit for bit as the host-decoded one (defaults, active-area crop, hot pixel repair; f32 and half), the demosaic claiming the parked copy except after hot pixel repair; deferred decoder downscale levels (`deferred_levels_develop_as_on_the_cpu`) equal the CPU decode and develop bit for bit, with its geometry and metadata, at every level in four orientations, f32 and half |
-| Core `braw_source`, `source::braw` unit tests, `source::read_at` | Blackmagic RAW through the source front door on fixture frames in vkraw-written movies: braw_rs reads those movies back (track, frame order, timescale, typed metadata); every request yields RGB of the crop equal to braw_rs's reconstruction, normalized and as raw codes, on a luma-guided and a colour-ratio fixture; the probe's size; `braw/*` keys and shot information; a clip without a crop delivering the coded picture with a warning; unknown cameras and mixed codec layouts refused with their reasons; the clip cache reopening a changed file; concurrent frames; blown highlights at exactly the reported clip level and no level on a lattice sensor; colour tags and as-shot gains from braw_rs's calibration, a develop, a CFA export written as RGB with its warning and a two-frame batch; decoder downscale levels per codec layout (1/2, 1/4, 1/8 classic; 1/2, 1/4 banded and four-colour; 2/3, 1/3, 1/6 large-block), a missing level giving the smallest, probed sizes and the coarsest level equal to braw_rs's scaled decode; the anamorphic squeeze as the recorded pixel aspect ratio, with no warning. Unit tests: frame rates, shutter (fraction and angle), f-number (not T-stops) and focal length parsing, illuminant codes, forward matrices of all 168 braw_rs calibrations mapping a neutral to D50 and giving braw_rs's Blackmagic Wide Gamut matrix to 2e-5, the analog balance of cameras that record balanced data, the baseline exposure against braw_rs's pipeline, positional reads. Real clips with `VKRAW_BRAW_DATASET` (decode or a named refusal; Wide Gamut against braw_rs) |
+| Core `braw_source`, `source::braw` unit tests, `source::read_at` | Blackmagic RAW through the public decoding interface on fixture frames in vkraw-written movies: braw_rs reads those movies back (track, frame order, timescale, typed metadata); every request yields RGB of the crop equal to braw_rs's reconstruction, normalized and as raw codes, on a luma-guided and a colour-ratio fixture; the probe's size; `braw/*` keys and shot information; a clip without a crop delivering the coded picture with a warning; unknown cameras and mixed codec layouts refused with their reasons; the clip cache reopening a changed file; concurrent frames; blown highlights at exactly the reported clip level and no level on a lattice sensor; colour tags and as-shot gains from braw_rs's calibration, a develop, a CFA export written as RGB with its warning and a two-frame batch; decoder downscale levels per codec layout (1/2, 1/4, 1/8 classic; 1/2, 1/4 banded and four-colour; 2/3, 1/3, 1/6 large-block), a missing level giving the smallest, probed sizes and the coarsest level equal to braw_rs's scaled decode; the anamorphic squeeze as the recorded pixel aspect ratio, with no warning. Unit tests: frame rates, shutter (fraction and angle), f-number (not T-stops) and focal length parsing, illuminant codes, forward matrices of all 168 braw_rs calibrations mapping a neutral to D50 and giving braw_rs's Blackmagic Wide Gamut matrix to 2e-5, the analog balance of cameras that record balanced data, the baseline exposure against braw_rs's pipeline, positional reads. Real clips with `VKRAW_BRAW_DATASET` (decode or a named refusal; Wide Gamut against braw_rs) |
 | Core `full_size_frames_ask_the_backend`, `gpu_incomplete_tiles_are_warned_about`, Vulkan `braw` unit tests (required-device Vulkan, `BRAW_FIXTURES`, `VKRAW_BRAW_DATASET`) | Blackmagic RAW decode on the GPU: full-size frames go to the backend with the frame's parameters and the clip's crop and come out as the CPU's, marked "(GPU)"; declines and reduced decodes take the host path; every fixture frame and one dataset clip per camera and codec layout bit for bit against the host, short bands, the memory limit's halving and decline, a cut sample's incomplete tiles, a refused frame that keeps the GPU |
 | Core `source` and `raw` unit tests, `rgb_source`, planning `decoder_downscaled_clips_are_planned_as_the_rgb_they_deliver`, app `settings`/`stages`/`clip_solves`/`persist` tests, CLI `decoder_downscale_reaches_the_develop_options` | Decode requests (`DecodeRequest::for_options` with and without CFA export), what each clip layout yields at each decoder downscale level (a missing level gives the smallest; a ProRes RAW clip without levels gives its mosaic), decoder clip levels used instead of the RGB estimate, lateral CA corrected on RGB sources and presolved from a downscaled clip's first frame, the post-demosaic correction centred on the sensor, no replan after a downscaled decode, the `decoder-downscale` setting's keys, stage, greyed settings, presets (old `decoder-demosaic` values migrated) and command line |
-| App `sequence`, `sequence_name`, discovery/import clip tests, `persist` sessions, `movie` clip plan, CLI `a_clip_converts_every_frame_to_numbered_exrs` and `sequence_names_and_clip_movies_follow_their_settings` | Clips as one sequence numbered by index, chunk files skipped or rejected, session frame indices and older sessions, template parsing/validation/rendering, placement (a clip's file, a file sequence's folder), start frames and selections named as their whole sequence, flatten-sequence presets migrated, clip movies at the clip's place and rate |
+| App `sequence`, `sequence_name`, discovery/import clip tests, `persist` project files, `movie` clip plan, CLI `a_clip_converts_every_frame_to_numbered_exrs` and `sequence_names_and_clip_movies_follow_their_settings` | Clips as one sequence numbered by index, chunk files skipped or rejected, session frame indices and older sessions, template parsing/validation/rendering, placement (a clip's file, a file sequence's folder), start frames and selections named as their whole sequence, flatten-sequence presets migrated, clip movies at the clip's place and rate |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Core `pixel_aspect`, `image` and `encoding` unit tests, `braw_source::anamorphic_clips_declare_their_squeeze_in_the_exr` (`BRAW_FIXTURES`), `mlv_source::the_sensor_readout_is_the_pixel_aspect_ratio`, `source::braw` unit tests, `openexr` (`VKRAW_OPENEXR_PYTHON`), app `settings`/`persist`/`view` tests, CLI `pixel_aspect_is_auto_or_a_custom_ratio` and `pixel_aspect_reaches_the_exr_header`, GUI `render::tests::layout_stretches_tiles_across_by_the_pixel_aspect` and `the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it` | Pixel aspect ratio: Auto takes the recorded ratio (1 without one) and Custom overrides it, quarter turns (EXIF 5-8) take the reciprocal in all eight orientations; DNG DefaultScale ratios (and an invalid tag ignored), Blackmagic RAW squeeze strings (`2x`, `1.33x`, `1.6X`, `2:1`, rejected forms), MLV RAWC readouts (1x3 gives 1/3); `pixelAspectRatio` written by the writer and the batch and read back with exrs and native OpenEXR, nonpositive ratios rejected, the stored size unchanged, `pixel-aspect`/`pixel-aspect-mode`/`source-pixel-aspect` metadata, the 2x cc6k_c116 fixture exported at 2; settings resolution, export key only (for EXR and ProRes), ProRes `pasp` spacing (core `prores::movie` and `prores::mov` tests, ffprobe's `sample_aspect_ratio`), validation, preset and session round trips and older presets as Auto; `--pixel-aspect` parsing; the viewer's stretched layout and level choice, inspector mapping to stored pixels, fit on the stretched width, the info bar's `PAR` for EXR and ProRes output alike, live custom changes without a develop |
 | Core `color::exposure` unit tests, `clip_exposure` integration tests, `raw` (DNG BaselineExposure), `braw_source` and `prores_raw_source` (recorded exposure), app `clip_exposure`, `settings`, `stages`, `live_color` and `persist` tests, CLI `exposure_is_metadata_off_or_stops` and `exposure_scales_the_developed_output_and_is_recorded`, GUI `the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset` | Clip exposure: sources report the exposure they record (ProRes RAW gain 8 is +3, the BRAW value equals its recorded entry, DNG tag rules); a scalar scaled into the output matrix equals the gain after it from -6 to +6 stops; Bayer and RGB sources scale by the exposure and record `clip-exposure-ev`/`clip-exposure-source`; CFA exports are unchanged; a per-clip override reaches only its clip's frames; settings resolve, validate and record only for developed output, classify in the develop stage and live colour, round-trip in presets and sessions (older files use the metadata); the live correction between exposures and for a clip with its own; the viewed clip's row, Shift+E drag clamped to the range, Reset and the CFA case |
@@ -208,33 +212,38 @@ black levels, colour calibration, orientation and EXIF fields.
 cargo run --release --locked -p vkraw-vulkan --example benchmark -- ri /path/to/frame.DNG 5 --profile
 ```
 
-Calculation precision is fixed. Mapping/wait includes GPU completion, so do not
-add it to GPU time. The benchmark reports cold and warm runs, host intervals, stages and allocation
-reuse. `--gpu-only` compares repeated GPU output against its cold result, measuring
-determinism rather than CPU parity. `--dump /external/output.f32` retains planar
-scene-linear RGB before colour processing. Unsupported timestamp fields are `None`.
+The benchmark reports the first run separately from later runs, along
+with CPU and GPU timings and buffer reuse. Time spent waiting for a
+mapped buffer includes GPU execution. Adding the two times would count
+some work twice.
 
-`tests/benchmark_batch.py` compares repeated same-CLI baseline/candidate builds,
-records adapter, wall time, stage totals, peak RSS/admitted frames, and compares
-native-reader EXR pixels. Its default GPU algorithms are GDWI and RI. Use builds
-with this CLI for both sides; archived pre-simplification binaries require their
-archived benchmark helper. Keep RAW footage, renders, reports and environments
-outside Git. Run measurements sequentially. Admission reservations are not RSS
-measurements; external decoder/driver/allocator overhead remains possible.
+Use `--gpu-only` to compare repeated GPU results with the first run.
+This checks repeatability. To inspect the scene-linear RGB planes before
+colour processing, use `--dump /external/output.f32`. Unsupported timing
+fields appear as `None`.
 
-Validate feature/fix branches locally, then open a focused PR against `main`.
-GitHub CI is manual-only to control runner costs. Pushes, merges and PRs do not
-start it. When requested, it runs Linux/Windows/macOS formatting, Clippy, a native
-release build with CPU/Vulkan support, CPU tests, independent OpenEXR checks,
-and CPU-only compilation. Tests
-use the optimized release profile and run serially. Hosted runners validate
-builds and CPU behavior; required GPU tests above must run on actual hardware.
-The software Vulkan runner reported failures in compensated arithmetic and
-profiling checks, so software rendering is not used as a GPU quality gate.
-Start it explicitly from Actions → Rust → Run workflow, or with
-`gh workflow run ci.yml --ref main`. Only start a hosted run when the owner
-requests it. Superseded manual runs are cancelled automatically. Merge after
-owner authorization and passing local checks, then delete the merged branch.
+Run `tests/benchmark_batch.py` to compare two builds with the same command-line
+interface. For older binaries, use the matching version of the benchmark
+script. The default GPU algorithms are GDWI and RI. Run the builds one at a
+time and keep footage, renders, reports and test environments outside Git.
+
+The script compares EXR pixels using an independent reader. It reports the
+GPU, elapsed time, time per stage, peak resident memory and peak number of
+active frames. Resident memory can exceed the scheduler’s reservation because
+the decoder, driver and system allocator also use memory.
+
+## Continuous integration
+
+Validate changes locally before merging with approval. The Rust workflow
+runs only on request. With the owner’s authorization, select
+**Actions → Rust → Run workflow** or run `gh workflow run ci.yml --ref main`.
+Starting a new run cancels superseded runs.
+
+The hosted checks cover formatting, Clippy, native release builds, CPU
+tests, independent OpenEXR checks and CPU-only builds on Linux, Windows
+and macOS. Tests run serially in the release profile. Run the required
+GPU checks on physical hardware. Software Vulkan has produced failures
+in the compensated arithmetic and profiling tests.
 
 The separate [release workflow](.github/workflows/release.yml) is the authorized
 exception: version-tag pushes build and package native binaries, smoke-test their
@@ -298,10 +307,9 @@ VKRAW_RHI_MEMORY_RAWS=a.RAF:b.CR2 cargo test --release -p vkraw-core --test rhi_
 
 ## GUI and application services
 
-`vkraw-app` holds the settings model and descriptors, discovery, output
-planning, the queue, presets/sessions and the export/preview coordinator;
-the CLI and GUI are adapters over it. Behaviour is tested through that
-service on synthetic DNGs:
+The desktop application and command line share `vkraw-app`. It manages
+settings, file discovery, output paths, the queue, projects and presets.
+It also coordinates exports and previews. These tests use synthetic DNGs.
 
 ```sh
 cargo test -p vkraw-app --release --locked
@@ -309,20 +317,26 @@ cargo test -p vkraw --release --locked --test gui_parity
 cargo test -p vkraw-core --release --locked --test shared_resources
 ```
 
-They cover settings defaults (CLI parity, ZIPS), inactive-value handling and
-field-attributed validation, descriptor round trips and a test-only registered
-algorithm and method setting (`tests/extensibility.rs`), recursive/overlapping
-imports, symlink cycles, unreadable folders, non-UTF-8 and wildcard filenames,
-cancellation, queue identity/reparenting/removal/undo/filters, pure output
-planning with strict collisions and no writes, frozen submissions, single-frame
-renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
-equal to a float EXR export, exposure mapping and the display formula,
-sequence detection (padding, separators, gaps, duplicates, native names and
-symlink names), grouping through filtering/removal/undo, import without opening files and
-cancellation within a large folder, presets/sessions with lossless paths,
-and identical CLI and GUI EXR pixels and
-metadata. Core tests cover shared admission with preview/batch alternation,
-the development gate, retention charges and in-place reconfiguration.
+The tests cover five areas.
+
+- **Settings** tests check defaults, inactive controls, validation errors,
+  serialization and the registration of a test algorithm in `tests/extensibility.rs`.
+- **Import** tests cover overlapping folders, symbolic link cycles, unreadable
+  folders, wildcards, non-UTF-8 filenames and cancellation during large scans.
+- **Queue** tests check item identity, moving items between folders, removal,
+  undo and filtering. Sequence tests cover padding, separators, gaps,
+  duplicates and grouping after queue edits.
+- **Export** tests check for path collisions before any files are written.
+  They also check that active batches retain their original settings,
+  single-frame exports work and skipped and cancelled frames are counted.
+- **Preview and project** tests reject stale results, check exposure and
+  display calculations, and compare preview pixels with a 32-bit floating-point
+  EXR. They verify that projects and presets preserve paths and that desktop
+  and command-line exports agree on EXR pixels and metadata.
+
+Core tests check that previews and exports take turns, share memory safely
+and account for retained buffers when settings change.
+
 `raw::dng_probe::tests` checks DNG sensor-IFD selection against rawler and
 uses a guarded seekable reader to reject full-file/pixel-payload reads during
 metadata probing. Malformed and non-DNG TIFF data retain decoder fallback.
@@ -335,31 +349,46 @@ VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-gui --locked
 cargo test --release -p vkraw-gui --locked -- --ignored --nocapture   # 10,000-frame queue timing
 ```
 
-`render::tests` render known samples (negative, 0.001, 0.18, HDR, NaN) through
-the viewer pipeline into Rgba8Unorm, Bgra8Unorm and sRGB-encoding targets for
-gamma 0.2/1/2.2/4 and several exposures and compare the framebuffer with
-`clamp(T(L·2^E))^(1/G)` with the preview tonescale both on and off;
-they also check channel replication and linear-light
-downsampling. `ui_tests` import, open the viewer, retarget it by selection,
-check that exposure/tonescale/gamma changes issue no processing request, switch the
-demosaic algorithm to the sensors an import adds, process the
-queue (including collapsed rows), skip existing outputs, remove a folder and
-undo, and type invalid and out-of-range values. Sequence UI coverage selects
-a group, scrubs across a gap, toggles detection without losing selection, and
-exports every member with its original filename. Viewer regressions check
-retaining old pixels while a new frame loads or fails, stale-result rejection,
-zoom/pan continuity across frames and resolutions, one/ten-frame keyboard
-navigation (including slider focus and bounds), and non-square pixels drawn
-stretched by their pixel aspect ratio with `PAR` in
-the info bar. Snapshot coverage checks
-settings and float-image retention, toggling T (repeat, release and focus loss),
-current display controls, navigation to a new image, Ctrl/Shift-click and
-Ctrl/Shift+T capture/clear, the button in Process Settings, and GPU framebuffer
-readback. A 20-tile checker fixture checks the first
-presented comparison frame with warm caches and after budget-driven eviction;
-ordinary preview uploads remain progressive. CLI integration compares
-exports with detection enabled and disabled. A glyph test checks that every
+`render::tests` sends known values through the viewer, including negative
+values, 0.001, 0.18, HDR values and NaN. It checks `Rgba8Unorm`, `Bgra8Unorm`
+and sRGB targets at gamma values of 0.2, 1, 2.2 and 4. At several exposures,
+it compares the framebuffer with the [display formula](docs/src/usage/gui.md#viewer-and-display-controls)
+with the tone curve on and off. It also checks channel isolation and
+downsampling in linear light.
+
+`ui_tests` exercises import, viewer selection, changing algorithms,
+rendering collapsed rows, skipping existing outputs, undoing removal and
+entering invalid values. Adjusting display exposure, tone curve or gamma
+must leave the processing queue unchanged.
+
+Sequence tests scrub across gaps, toggle grouping without losing selection
+and check exported filenames. Viewer tests check that the previous frame
+remains visible while a new frame loads or fails. They also cover zoom and
+pan across resolution changes, stepping one or ten frames with the slider
+focused, and correct display of non-square pixels.
+
+Snapshot tests cover saved settings and image data, keyboard repeat and
+focus changes, navigation, the **Process Settings** button and GPU readback.
+A 20-tile checkerboard verifies the first comparison frame both with a warm
+cache and after eviction. Ordinary previews can still load progressively.
+
+A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these
 tests skip unless `VKRAW_REQUIRE_VULKAN=1`. Native drag-and-drop, dialogs,
-multi-monitor/DPI behaviour and non-Linux platforms need the manual checks in
-[docs/GUI.md](docs/GUI.md#validation-status).
+multi-monitor/DPI behaviour and non-Linux platforms need manual checks.
+On each supported desktop, drop a folder, preview a frame, move the viewer
+between monitors, then save and reopen a [project](docs/src/usage/projects.md).
+Verify the queue, trim points and output destination survive the round trip.
+
+## Manual checks for the documentation
+
+Build the book with mdBook, mdbook-mermaid and mdbook-katex installed.
+The link check runs on the generated HTML so heading fragments and assets
+are checked as readers see them.
+
+```sh
+mdbook build docs
+python3 .github/scripts/check_book.py docs/book
+cargo test --locked -p vkraw-core --test descriptor_docs
+cargo test --locked -p vkraw --test cli
+```

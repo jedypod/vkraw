@@ -37,7 +37,7 @@ LINUX_ALLOWED_LIBS = frozenset({
 LINUX_MAX_GLIBC = (2, 28)
 WINDOWS = (["vkraw.com", "vkraw.exe"], {})
 MACOS = (["vkraw.app/Contents/MacOS/vkraw"],
-         {"docs/MACOS.md": "README-macOS.txt"})
+         {"docs/src/usage/macos.md": "README-macOS.txt"})
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 TAG = re.compile(
@@ -133,7 +133,11 @@ def package(tag, target, output, built=None, root=ROOT):
         for filename in ("README.md", "RELEASING.md", "TESTING.md", "THIRD_PARTY.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"):
             shutil.copy2(root / filename, payload / filename)
         for directory in ("docs", "licenses"):
-            shutil.copytree(root / directory, payload / directory)
+            shutil.copytree(
+                root / directory,
+                payload / directory,
+                ignore=shutil.ignore_patterns("book") if directory == "docs" else None,
+            )
         for source_path, name in extras.items():
             shutil.copy2(root / source_path, payload / name)
         # A bundle is copied whole: its signature covers every file.

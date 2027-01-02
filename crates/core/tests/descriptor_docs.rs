@@ -42,7 +42,10 @@ fn number(cell: &str) -> Option<usize> {
 
 #[test]
 fn tiling_table_matches_every_descriptor() {
-    let rows = table(&doc("TILING.md"), "| Algorithm | Halo on each side |");
+    let rows = table(
+        &doc("src/performance/memory.md"),
+        "| Algorithm | Halo on each side |",
+    );
     let algorithms = documented();
     assert_eq!(rows.len(), algorithms.len());
     for (name, algorithm) in algorithms {
@@ -50,7 +53,7 @@ fn tiling_table_matches_every_descriptor() {
         let row = rows
             .iter()
             .find(|row| row[0].eq_ignore_ascii_case(&name))
-            .unwrap_or_else(|| panic!("TILING.md lacks {name}"));
+            .unwrap_or_else(|| panic!("src/performance/memory.md lacks {name}"));
         assert_eq!(number(&row[1]), d.halo, "{name} halo");
         assert_eq!(
             number(&row[2]),
@@ -67,14 +70,17 @@ fn tiling_table_matches_every_descriptor() {
 
 #[test]
 fn architecture_halo_table_matches_every_descriptor() {
-    let rows = table(&doc("ARCHITECTURE.md"), "| Algorithm | Halo per side |");
+    let rows = table(
+        &doc("src/internals/architecture.md"),
+        "| Algorithm | Halo per side |",
+    );
     let algorithms = documented();
     assert_eq!(rows.len(), algorithms.len());
     for (name, algorithm) in algorithms {
         let row = rows
             .iter()
             .find(|row| row[0] == name)
-            .unwrap_or_else(|| panic!("ARCHITECTURE.md lacks {name}"));
+            .unwrap_or_else(|| panic!("src/internals/architecture.md lacks {name}"));
         assert_eq!(number(&row[1]), algorithm.descriptor().halo, "{name}");
     }
 }

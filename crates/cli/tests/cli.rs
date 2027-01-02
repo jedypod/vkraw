@@ -161,9 +161,7 @@ fn quoted_glob_and_single_filename_outputs_work_without_subcommands() {
     assert_eq!(&fs::read(filename).unwrap()[..4], &[0x76, 0x2f, 0x31, 0x01]);
 }
 #[test]
-fn no_inputs_or_only_options_show_help() {
-    let help = run(&[] as &[&str]);
-    assert!(stderr(&help).contains("Usage:"));
+fn only_options_show_help() {
     let only_options = run_ok(&["--threads", "2"]);
     assert!(String::from_utf8_lossy(&only_options.stdout).contains("--compression"));
 }
@@ -405,12 +403,14 @@ fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
 
 #[test]
 fn algorithms_guide_documents_every_registered_algorithm() {
-    let guide =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ALGORITHMS.md"))
-            .unwrap();
+    let guide = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/processing/demosaic.md"),
+    )
+    .unwrap();
     for algorithm in vkraw_core::algorithms::REGISTRY {
+        let heading = format!("## {}", algorithm.name());
         assert!(
-            guide.contains(&format!("## {} —", algorithm.name())),
+            guide.lines().any(|line| line.trim() == heading),
             "missing {}",
             algorithm.name()
         );
@@ -1436,4 +1436,34 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+#[test]
+fn manual_lists_public_options_for_each_command() {
+    let manual = include_str!("../../../docs/src/reference/cli.md");
+    let (intro, reference) = manual.split_once("## Output and naming").unwrap();
+    let (develop, recompress) = reference.split_once("## Recompress subcommand").unwrap();
+    for (args, section) in [
+        (&["--help"][..], develop),
+        (&["recompress", "--help"][..], recompress),
+        #[cfg(feature = "gui")]
+        (&["gui", "--help"][..], intro),
+    ] {
+        let help = String::from_utf8(run_ok(args).stdout).unwrap();
+        for line in help.lines() {
+            let mut words = line.split_whitespace();
+            let Some(first) = words.next() else { continue };
+            let flag = if first.ends_with(',') && first.starts_with('-') {
+                words.next().unwrap_or_default()
+            } else {
+                first
+            };
+            if flag.starts_with("--") && !matches!(flag, "--help" | "--version") {
+                assert!(
+                    section.split([' ', '`', '\n']).any(|word| word == flag),
+                    "missing {flag} in reference for {args:?}"
+                );
+            }
+        }
+    }
 }

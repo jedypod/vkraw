@@ -752,7 +752,7 @@ static FIELDS: &[Field] = &[
         id: "algorithm",
         label: "Algorithm",
         group: Group::Demosaic,
-        help: "Demosaic algorithm; docs/ALGORITHMS.md compares them.",
+        help: "Demosaic algorithm; docs/src/processing/demosaic.md compares them.",
         kind: |r| {
             Kind::Choice(
                 r.algorithms

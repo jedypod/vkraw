@@ -105,6 +105,8 @@ class ReleaseTests(unittest.TestCase):
     def test_tar_preserves_executable_docs_notices_and_metadata(self):
         target = "x86_64-unknown-linux-gnu"
         output = self.root / "dist"
+        (self.root / "docs/book").mkdir()
+        (self.root / "docs/book/index.html").write_text("local preview")
         archive_path = release.package("v1.2.3", target, output, self.built(target), self.root)
         stem = f"vkraw-v1.2.3-{target}"
         self.assertEqual(archive_path.name, f"{stem}.tar.xz")
@@ -114,6 +116,8 @@ class ReleaseTests(unittest.TestCase):
         payload = self.root / "extracted" / stem
         release.smoke(payload / "vkraw", "1.2.3")
         self.assertTrue((payload / "vkraw.desktop").is_file())
+        self.assertFalse((payload / "docs/book").exists())
+        self.assertTrue((payload / "docs/src/usage/macos.md").is_file())
         self.assertFalse((payload / "README-macOS.txt").exists())
         self.assertEqual((payload / "licenses/notice.txt").read_text(), "retained notice\n")
         self.assertTrue((payload / "RELEASING.md").is_file())
@@ -131,6 +135,8 @@ class ReleaseTests(unittest.TestCase):
             stem = f"vkraw-v1.2.3-{target}"
             with tarfile.open(archive_path, "r:xz") as archive:
                 names = archive.getnames()
+                readme = archive.extractfile(f"{stem}/README-macOS.txt").read()
+                self.assertEqual(readme, (self.root / "docs/src/usage/macos.md").read_bytes())
                 member = archive.getmember(f"{stem}/vkraw.app/Contents/MacOS/vkraw")
                 self.assertEqual(member.mode & 0o777, 0o755)
             self.assertIn(f"{stem}/vkraw.app/Contents/Info.plist", names)

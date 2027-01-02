@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" role="img" aria-labelledby="title"><title id="title">DMOD edge response · linear RGB</title><rect width="900" height="300" rx="10" fill="#1c1c1c"/><g font-family="sans-serif" fill="#eeeeee">
+<text x="24" y="32" font-size="20" text-anchor="start" fill="#eeeeee">DMOD edge response · linear RGB</text>
+<text x="735" y="31" font-size="17" text-anchor="start" fill="#ff8378">R</text>
+<path d="M709 25 h20" stroke="#ff8378" stroke-width="3"/>
+<text x="792" y="31" font-size="17" text-anchor="start" fill="#62dfaa">G</text>
+<path d="M766 25 h20" stroke="#62dfaa" stroke-width="3"/>
+<text x="849" y="31" font-size="17" text-anchor="start" fill="#76b8ff">B</text>
+<path d="M823 25 h20" stroke="#76b8ff" stroke-width="3"/>
+<text x="183.5" y="68" font-size="17" text-anchor="middle" fill="#eeeeee">Filter off</text>
+<text x="45" y="243" font-size="14" text-anchor="end" fill="#eeeeee">0</text>
+<path d="M55.0 238 h257.0" stroke="#464646"/>
+<text x="45" y="204" font-size="14" text-anchor="end" fill="#eeeeee">0.25</text>
+<path d="M55.0 199 h257.0" stroke="#464646"/>
+<text x="45" y="165" font-size="14" text-anchor="end" fill="#eeeeee">0.5</text>
+<path d="M55.0 160 h257.0" stroke="#464646"/>
+<text x="45" y="126" font-size="14" text-anchor="end" fill="#eeeeee">0.75</text>
+<path d="M55.0 121 h257.0" stroke="#464646"/>
+<text x="45" y="87" font-size="14" text-anchor="end" fill="#eeeeee">1</text>
+<path d="M55.0 82 h257.0" stroke="#464646"/>
+<text x="55.0" y="259" font-size="14" text-anchor="start" fill="#eeeeee">-8</text>
+<text x="183.5" y="259" font-size="14" text-anchor="middle" fill="#eeeeee">0</text>
+<path d="M183.5 82 v156" stroke="#868686" stroke-dasharray="3 4"/>
+<text x="312.0" y="259" font-size="14" text-anchor="end" fill="#eeeeee">8</text>
+<polyline points="55.0,234.85 71.1,234.84 87.1,234.85 103.2,234.84 119.2,234.85 135.3,234.83 151.4,234.85 167.4,235.14 183.5,224.94 199.6,118.39 215.6,116.26 231.7,116.24 247.8,116.26 263.8,116.24 279.9,116.26 295.9,116.25 312.0,116.26" fill="none" stroke="#ff8378" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="55.0,234.88 71.1,234.87 87.1,234.88 103.2,234.87 119.2,234.88 135.3,234.87 151.4,234.89 167.4,234.87 183.5,224.26 199.6,116.74 215.6,116.29 231.7,116.28 247.8,116.29 263.8,116.28 279.9,116.29 295.9,116.28 312.0,116.29" fill="none" stroke="#62dfaa" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="55.0,234.92 71.1,234.91 87.1,234.92 103.2,234.91 119.2,234.93 135.3,234.92 151.4,234.93 167.4,234.91 183.5,224.01 199.6,117.16 215.6,116.51 231.7,116.30 247.8,116.34 263.8,116.35 279.9,116.37 295.9,116.35 312.0,116.37" fill="none" stroke="#76b8ff" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<text x="461.5" y="68" font-size="17" text-anchor="middle" fill="#eeeeee">Lowpass only</text>
+<path d="M333.0 238 h257.0" stroke="#464646"/>
+<path d="M333.0 199 h257.0" stroke="#464646"/>
+<path d="M333.0 160 h257.0" stroke="#464646"/>
+<path d="M333.0 121 h257.0" stroke="#464646"/>
+<path d="M333.0 82 h257.0" stroke="#464646"/>
+<text x="333.0" y="259" font-size="14" text-anchor="start" fill="#eeeeee">-8</text>
+<text x="461.5" y="259" font-size="14" text-anchor="middle" fill="#eeeeee">0</text>
+<path d="M461.5 82 v156" stroke="#868686" stroke-dasharray="3 4"/>
+<text x="590.0" y="259" font-size="14" text-anchor="end" fill="#eeeeee">8</text>
+<polyline points="333.0,234.85 349.1,234.85 365.1,234.85 381.2,234.85 397.2,234.85 413.3,234.59 429.4,234.93 445.4,235.03 461.5,223.00 477.6,139.04 493.6,101.79 509.7,126.11 525.8,116.50 541.8,116.25 557.9,116.26 573.9,116.26 590.0,116.26" fill="none" stroke="#ff8378" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="333.0,234.88 349.1,234.88 365.1,234.88 381.2,234.88 397.2,234.87 413.3,234.67 429.4,234.95 445.4,234.77 461.5,222.44 477.6,137.56 493.6,102.16 509.7,126.22 525.8,116.47 541.8,116.28 557.9,116.29 573.9,116.29 590.0,116.29" fill="none" stroke="#62dfaa" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="333.0,234.92 349.1,234.92 365.1,234.92 381.2,234.92 397.2,234.92 413.3,234.71 429.4,234.99 445.4,234.79 461.5,222.12 477.6,137.75 493.6,102.63 509.7,126.08 525.8,116.51 541.8,116.37 557.9,116.37 573.9,116.36 590.0,116.36" fill="none" stroke="#76b8ff" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<text x="739.5" y="68" font-size="17" text-anchor="middle" fill="#eeeeee">Lowpass + sharpen 0.1</text>
+<path d="M611.0 238 h257.0" stroke="#464646"/>
+<path d="M611.0 199 h257.0" stroke="#464646"/>
+<path d="M611.0 160 h257.0" stroke="#464646"/>
+<path d="M611.0 121 h257.0" stroke="#464646"/>
+<path d="M611.0 82 h257.0" stroke="#464646"/>
+<text x="611.0" y="259" font-size="14" text-anchor="start" fill="#eeeeee">-8</text>
+<text x="739.5" y="259" font-size="14" text-anchor="middle" fill="#eeeeee">0</text>
+<path d="M739.5 82 v156" stroke="#868686" stroke-dasharray="3 4"/>
+<text x="868.0" y="259" font-size="14" text-anchor="end" fill="#eeeeee">8</text>
+<polyline points="611.0,234.85 627.1,234.85 643.1,234.85 659.2,234.85 675.2,234.86 691.3,234.58 707.4,235.05 723.4,235.41 739.5,223.64 755.6,130.28 771.6,93.60 787.7,126.21 803.8,116.46 819.8,116.25 835.9,116.26 851.9,116.26 868.0,116.26" fill="none" stroke="#ff8378" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="611.0,234.88 627.1,234.88 643.1,234.88 659.2,234.88 675.2,234.87 691.3,234.67 707.4,235.07 723.4,235.11 739.5,222.94 755.6,128.13 771.6,94.06 787.7,126.37 803.8,116.42 819.8,116.28 835.9,116.29 851.9,116.29 868.0,116.29" fill="none" stroke="#62dfaa" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<polyline points="611.0,234.92 627.1,234.92 643.1,234.92 659.2,234.92 675.2,234.92 691.3,234.72 707.4,235.11 723.4,235.15 739.5,222.62 755.6,128.55 771.6,94.71 787.7,126.21 803.8,116.45 819.8,116.37 835.9,116.37 851.9,116.36 868.0,116.36" fill="none" stroke="#76b8ff" stroke-width="2.35" stroke-linejoin="round" opacity="0.9"/>
+<text x="453" y="286" font-size="15" text-anchor="middle" fill="#eeeeee">Horizontal offset from centre (pixels)</text>
+</g></svg>

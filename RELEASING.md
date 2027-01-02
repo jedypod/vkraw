@@ -1,12 +1,16 @@
 # Publishing a release
 
-Ordinary CI stays manual. Only pushing a `v` version tag starts the release
-workflow automatically. Manual dispatch accepts an existing tag for retry.
-Pushing a tag deliberately starts hosted runners; GitHub account billing/spending
-limits must allow the run. No additional credentials are required: the workflow
-uses GitHub's built-in token, with release write access only in the publish job.
+Pushing a version tag beginning with `v` starts the release workflow
+automatically. You can also retry an existing tag manually. Other CI checks
+run only on request.
+
+A release uses hosted runners, so check the account’s spending limit before
+pushing a tag. The workflow uses GitHub’s built-in token. Only the publish
+job can write releases.
 
 ## Release packages
+
+The workflow builds four binary archives and one source archive.
 
 | Target | Archive | Build environment |
 | --- | --- | --- |
@@ -15,23 +19,22 @@ uses GitHub's built-in token, with release write access only in the publish job.
 | macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 15 Intel, deployment target 13.0 |
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
 
-The default build includes CPU and GPU support. CPU use needs no driver. GPU mode
-needs a Vulkan driver on Linux and Windows, and uses Metal on macOS.
+The default build supports CPU and GPU processing. Linux and Windows use
+Vulkan for GPU processing. macOS uses Metal.
 
-Every binary archive contains a versioned directory with the command-line tool and
-the GUI, README, documentation, existing attribution/license files, Cargo.lock and
-BUILD.json (version, commit, target and compiler).
+Each binary archive contains a versioned directory with the application,
+README, manual, attribution and licence files, `Cargo.lock` and `BUILD.json`.
+The build record lists the version, commit, target and compiler.
 
-- Linux: `vkraw`, plus `vkraw.desktop` and `vkraw.png` for the menu entry.
-- Windows: `vkraw.exe` (GUI-subsystem binary) and `vkraw.com` (console-subsystem launcher stub).
-- macOS: `vkraw.app` containing `vkraw`, and `README-macOS.txt`
-  ([docs/MACOS.md](docs/MACOS.md)), which says how to clear the quarantine flag and
-  run the command-line tool. The application is signed ad hoc, not with a Developer
-  ID, and is not notarized.
+- Linux includes `vkraw`, the desktop entry `vkraw.desktop` and the icon `vkraw.png`.
+- Windows includes `vkraw.exe` and the console launcher `vkraw.com`.
+- macOS includes `vkraw.app` and [the installation guide](docs/src/usage/macos.md)
+  as `README-macOS.txt`. The application uses an ad hoc signature and has
+  no Apple notarization.
 
-SHA256SUMS covers all four binary archives and the source archive.
+`SHA256SUMS` covers all five archives.
 
-The `vkraw-vVERSION-source.tar.gz` asset contains the tagged tracked source,
+The `vkraw-vVERSION-source.tar.gz` archive contains the source at the tagged commit,
 Cargo.lock, dependency sources and their notices under `vendor/`, plus Cargo's
 source replacement configuration. With Rust and the platform's build toolchain
 installed, it builds without fetching dependencies:
@@ -42,12 +45,14 @@ cargo build -p vkraw --profile optimized --locked --offline
 
 ## Create a version tag
 
+The tag must match the Cargo version, including any prerelease suffix.
+
 1. Update `[workspace.package].version` in Cargo.toml and the workspace entries
    in Cargo.lock together. Run the local checks in TESTING.md, including required
    GPU/independent-reader checks on available hardware. Merge the version change
    onto main after owner review.
-2. From clean, updated main, create an annotated version tag that exactly matches
-   Cargo's version, including any prerelease suffix:
+2. Start with a clean checkout of `main`. Replace `0.1.0` in this example
+   with the version you intend to release.
 
    ```sh
    git switch main
@@ -56,15 +61,17 @@ cargo build -p vkraw --profile optimized --locked --offline
    git push origin v0.1.0
    ```
 
-   Substitute the intended version. A tag such as `v0.2.0-rc.1` requires Cargo
+   A tag such as `v0.2.0-rc.1` requires Cargo
    version `0.2.0-rc.1` and produces a GitHub prerelease. Invalid/mismatched tags
    or commits outside main history fail before the four builds start.
-3. Watch Actions → Release. The workflow builds each platform on its own runner
-   with `./build --optimized`, checks that both executables start, packages them, bundles locked source dependencies and generates checksums. It
-   creates a draft, uploads every asset, then publishes the release with
-   generated release notes. If any platform fails, no release is published.
-   Temporary Actions artifacts expire after one day; the release assets remain
-   available.
+3. Follow the run under **Actions → Release**. Each runner builds with
+   `./build --optimized` and checks that both the command line and desktop
+   interface respond to help requests. The workflow packages the builds
+   and dependency sources, generates checksums and uploads the assets
+   to a draft release. It publishes only if all four builds succeed.
+
+Temporary workflow artifacts expire after one day. Published assets remain
+available on the release page.
 
 ## Dry-run and retry
 
@@ -82,12 +89,12 @@ To publish or retry from an existing tag, set `publish=true` (and optionally
 gh workflow run release.yml --ref main -f publish=true -f tag=v0.1.0
 ```
 
-A retry may replace assets on an incomplete draft and publish when complete.
-Already published releases are refused before rebuilding. Use a new version tag
-for a correction; do not move a published tag. If only the publish job failed and
-the build artifacts have not expired, re-run failed jobs to reuse the builds.
+A retry can replace assets in an incomplete draft. If only the publish job
+failed and the artifacts are still available, rerun the failed jobs to
+reuse those builds. For a published release, make corrections under a new
+version tag.
 
-Workflow syntax is checked locally with `actionlint`. Packaging regressions run
-with `python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v`.
-Version/help smoke tests check executable startup; CPU image tests and actual
-Vulkan image quality remain part of the pre-tag validation in TESTING.md.
+Check the workflow syntax locally with `actionlint`. Run the packaging
+tests with `python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v`.
+The version and help checks verify startup. Run the [image processing
+tests](TESTING.md) on CPU and GPU before tagging.
