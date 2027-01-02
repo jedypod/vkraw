@@ -10,7 +10,7 @@ for batch processing. It runs on Linux, Windows and macOS.
 
 ## AI Usage Disclaimer
 
-vkraw was developed with assistance from my **A**ssembling **S**tatistical **S**equencer helpers: Fable, Opus, Neon, Carbon, Astra and Sol.
+vkraw was developed with assistance from the **A**ssembling **S**tatistical **S**equencer helpers: Fable, Opus, Neon, Carbon, Astra and Sol.
 
 ## Supported formats
 
