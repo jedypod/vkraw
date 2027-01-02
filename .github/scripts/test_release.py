@@ -102,6 +102,30 @@ class ReleaseTests(unittest.TestCase):
         return binary
 
     @unittest.skipIf(os.name == "nt", "Unix executable fixture")
+    @unittest.skipUnless(os.name == "posix", "requires a POSIX shell")
+    def test_build_recognizes_windows_exe_even_when_both_names_resolve(self):
+        # Git Bash resolves a test for vkraw to vkraw.exe as well.
+        target = self.root / "target"
+        profile = target / "optimized"
+        profile.mkdir(parents=True)
+        (profile / "vkraw.exe").write_bytes(b"gui")
+        (profile / "vkraw").symlink_to("vkraw.exe")
+        cargo = self.root / "cargo"
+        cargo.write_text(
+            '#!/bin/sh\nif [ "$6" = vkraw-win-stub ]; then\n'
+            '    printf stub > "$CARGO_TARGET_DIR/optimized/vkraw-com.exe"\nfi\n'
+        )
+        cargo.chmod(0o755)
+        output = self.root / "built"
+        subprocess.run(
+            ["sh", release.ROOT / "build", "--optimized", output],
+            env=dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}",
+                     CARGO_TARGET_DIR=str(target)),
+            check=True, capture_output=True,
+        )
+        self.assertEqual((output / "vkraw.exe").read_bytes(), b"gui")
+        self.assertEqual((output / "vkraw.com").read_bytes(), b"stub")
+
     def test_tar_preserves_executable_docs_notices_and_metadata(self):
         target = "x86_64-unknown-linux-gnu"
         output = self.root / "dist"

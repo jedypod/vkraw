@@ -62,7 +62,8 @@ cargo build --profile "$profile" --locked -p vkraw $features
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 binary="$target_dir/$profile/vkraw"
 windows=false
-if [ ! -f "$binary" ] && [ -f "$binary.exe" ]; then
+# Git Bash also resolves the extensionless name to vkraw.exe.
+if [ -f "$binary.exe" ]; then
     binary="$binary.exe"
     windows=true
 fi
